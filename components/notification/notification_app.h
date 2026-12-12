@@ -119,6 +119,7 @@ typedef struct {
 struct NotificationApp {
     FuriMessageQueue* queue;
     FuriPubSub* event_record;
+    FuriPubSubSubscription* storage_subscription;
     FuriTimer* display_timer;
     /* Second idle stage: the display dims first, then this fires and the
      * device enters deep sleep. */
@@ -147,6 +148,10 @@ struct NotificationApp {
 
 /** Save current settings (enqueues a save message to the notification thread). */
 void notification_message_save_settings(NotificationApp* app);
+
+/** Save current settings and wait until they are written. Safe to call before
+ * a reboot/shutdown so a just-changed colour or timeout cannot be lost. */
+void notification_message_save_settings_block(NotificationApp* app);
 
 /** Push settings.led_color to the WS2812 ring. Call after settings.led_color
  * changes so the LEDs reflect it without requiring a reboot. */

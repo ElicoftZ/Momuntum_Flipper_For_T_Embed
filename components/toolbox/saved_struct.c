@@ -324,7 +324,7 @@ static bool saved_struct_nvs_save(
     size_t size,
     uint8_t magic,
     uint8_t version) {
-    FURI_LOG_W(TAG, "No SD card, saving \"%s\" to NVS", path);
+    FURI_LOG_I(TAG, "Saving \"%s\" to NVS backup", path);
 
     /* Den Write auf einen Task mit internem DRAM-Stack auslagern — plain
      * xTaskCreate liefert hier einen internen Stack (kein SPIRAM_ALLOW_STACK),
@@ -369,13 +369,30 @@ bool saved_struct_save(
 
     FURI_LOG_I(TAG, "Saving \"%s\" (%u bytes)", path, (unsigned)size);
 
+    bool result = false;
+
+    /* SD card file (primary). */
     Storage* storage = saved_struct_storage_open();
-    if(!storage) {
-        return saved_struct_nvs_save(path, data, size, magic, version);
+    if(storage) {
+        result = saved_struct_file_save(storage, path, data, size, magic, version);
+        furi_record_close(RECORD_STORAGE);
     }
 
-    bool result = saved_struct_file_save(storage, path, data, size, magic, version);
-    furi_record_close(RECORD_STORAGE);
+    /* Keep an NVS mirror as well.
+     *
+     * Several services (notification, desktop, the clock restore in
+     * furi_hal_rtc_init) run before the storage service has published its
+     * record. In that window saved_struct_load() can only read NVS. Previously
+     * the NVS copy was written only when no card was present, so the early
+     * boot path kept loading compiled-in defaults and the user's LED colour,
+     * backlight timeout and clock looked reset after every reboot even though
+     * a good copy sat on the card. Mirroring every save keeps the early-boot
+     * data current. It also preserves the change if the card is removed or a
+     * write fails later. */
+    if(saved_struct_nvs_save(path, data, size, magic, version)) {
+        result = true;
+    }
+
     return result;
 }
 
