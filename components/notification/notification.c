@@ -438,10 +438,14 @@ static bool notification_load_settings(NotificationApp* app) {
         app->settings = tmp;
         FURI_LOG_I(
             TAG,
-            "LOAD ok: brightness=%.2f vol=%.2f delay_ms=%u",
+            "LOAD ok: ui=%u fg=%u led=0x%06lX off=%u sleep=%u bright=%.2f vol=%.2f",
+            (unsigned)app->settings.ui_color_index,
+            (unsigned)app->settings.ui_fg_color_index,
+            (unsigned long)(app->settings.led_color & 0xFFFFFF),
+            (unsigned)app->settings.display_off_delay_ms,
+            (unsigned)app->settings.display_sleep_delay_ms,
             (double)app->settings.display_brightness,
-            (double)app->settings.speaker_volume,
-            (unsigned)app->settings.display_off_delay_ms);
+            (double)app->settings.speaker_volume);
     } else {
         FURI_LOG_W(TAG, "LOAD failed — using defaults");
     }
@@ -463,15 +467,23 @@ static bool notification_load_settings(NotificationApp* app) {
      *     black (or near it): keep the selection as Custom -- don't lose that
      *     the user had chosen a custom color at all -- and only replace the
      *     unusable black VALUE with a safe, visible default. */
-    if(app->settings.ui_color_index == 0) {
-        FURI_LOG_W(TAG, "UI Background loaded as Black preset -- forcing Orange default");
-        app->settings.ui_color_index = 1; /* Orange */
-    } else if(app->settings.ui_color_index == UI_COLOR_CUSTOM_INDEX) {
-        uint32_t c = app->settings.ui_custom_color;
-        uint8_t r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
-        if(r < 24 && g < 24 && b < 24) {
-            FURI_LOG_W(TAG, "UI Background custom color loaded black -- forcing a visible default");
-            app->settings.ui_custom_color = UI_CUSTOM_DEFAULT_RGB; /* stays Custom, just not black */
+    /* A black background is only a problem when the foreground is black too:
+     * that combination is genuinely unreadable and locks the user out of the
+     * settings menu. Black-on-white / white-on-black is a perfectly valid
+     * theme, though -- the old check forced every black background back to
+     * Orange, which silently discarded the user's saved colour on each boot. */
+    const bool foreground_dark = (app->settings.ui_fg_color_index == 0);
+    if(foreground_dark) {
+        if(app->settings.ui_color_index == 0) {
+            FURI_LOG_W(TAG, "Black-on-black UI -- forcing Orange background");
+            app->settings.ui_color_index = 1; /* Orange */
+        } else if(app->settings.ui_color_index == UI_COLOR_CUSTOM_INDEX) {
+            uint32_t c = app->settings.ui_custom_color;
+            uint8_t r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+            if(r < 24 && g < 24 && b < 24) {
+                FURI_LOG_W(TAG, "Black-on-black custom UI -- forcing a visible background");
+                app->settings.ui_custom_color = UI_CUSTOM_DEFAULT_RGB; /* stays Custom */
+            }
         }
     }
     return ok;
@@ -487,7 +499,12 @@ static bool notification_save_settings(NotificationApp* app) {
     if(ok) {
         FURI_LOG_I(
             TAG,
-            "SAVE ok: brightness=%.2f vol=%.2f",
+            "SAVE ok: ui=%u fg=%u led=0x%06lX off=%u sleep=%u bright=%.2f vol=%.2f",
+            (unsigned)app->settings.ui_color_index,
+            (unsigned)app->settings.ui_fg_color_index,
+            (unsigned long)(app->settings.led_color & 0xFFFFFF),
+            (unsigned)app->settings.display_off_delay_ms,
+            (unsigned)app->settings.display_sleep_delay_ms,
             (double)app->settings.display_brightness,
             (double)app->settings.speaker_volume);
     } else {
