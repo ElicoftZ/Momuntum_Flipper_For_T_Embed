@@ -11,6 +11,8 @@
 
 A port of the [Flipper Zero](https://flipperzero.one/) firmware — with the **Momentum** feature set — to the **LilyGo T-Embed CC1101** and other ESP32 boards. It brings the Flipper Zero UI, services, and application framework to affordable ESP32 hardware — no Flipper Zero required.
 
+# COMING SOON MERGE TO CARDPUTER PORT
+
 ## ✨ New in v2 — written for this fork
 
 Added for the LilyGo T-Embed by [ElicoftZ](https://github.com/ElicoftZ). These are original
