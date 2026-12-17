@@ -72,7 +72,8 @@ static bool saved_struct_file_save(
     const void* data,
     size_t size,
     uint8_t magic,
-    uint8_t version) {
+    uint8_t version,
+    uint32_t generation) {
     // Make sure the containing directory exists ("/int" maps to "/sdcard/.int")
     FuriString* dirname = furi_string_alloc();
     path_extract_dirname(path, dirname);
@@ -86,7 +87,7 @@ static bool saved_struct_file_save(
         .version = version,
         .checksum = saved_struct_checksum(data, size),
         .flags = 0,
-        .timestamp = 0,
+        .timestamp = generation,
     };
 
     File* file = storage_file_alloc(storage);
@@ -118,7 +119,8 @@ static bool saved_struct_file_load(
     void* data,
     size_t size,
     uint8_t magic,
-    uint8_t version) {
+    uint8_t version,
+    uint32_t* generation_out) {
     File* file = storage_file_alloc(storage);
     uint8_t* data_read = malloc(size);
     SavedStructHeader header;
@@ -156,6 +158,7 @@ static bool saved_struct_file_load(
         }
 
         memcpy(data, data_read, size);
+        if(generation_out) *generation_out = header.timestamp;
         result = true;
     } while(false);
 
@@ -237,7 +240,8 @@ static bool saved_struct_nvs_load(
     void* data,
     size_t size,
     uint8_t magic,
-    uint8_t version) {
+    uint8_t version,
+    uint32_t* generation_out) {
     uint8_t* blob = NULL;
     size_t blob_size = 0;
     if(!saved_struct_nvs_read_blob(path, &blob, &blob_size)) return false;
@@ -254,6 +258,7 @@ static bool saved_struct_nvs_load(
         if(header.checksum != saved_struct_checksum(payload, size)) break;
 
         memcpy(data, payload, size);
+        if(generation_out) *generation_out = header.timestamp;
         result = true;
     } while(false);
 
@@ -268,9 +273,16 @@ typedef struct {
     size_t size;
     uint8_t magic;
     uint8_t version;
+    volatile uint32_t generation;
     volatile bool result;
     volatile bool done;
 } SavedStructNvsWriteCtx;
+
+/* Monotonic generation counter shared by the SD and NVS copies. The copy with
+ * the higher generation is the one that was written last, so a failed SD write
+ * (full / read-only card) can no longer be undone by a stale file on the next
+ * boot. Stored in the same NVS namespace as the blobs. */
+#define NVS_GENERATION_KEY "gen"
 
 /* Führt den eigentlichen NVS-Write aus — MUSS auf einem Task mit INTERNEM DRAM-
  * Stack laufen (siehe saved_struct_nvs_save). nvs_commit schaltet den Flash-Cache
@@ -284,35 +296,44 @@ static void saved_struct_nvs_write_task(void* p) {
     char key[16];
     path_to_nvs_key(ctx->path, key, sizeof(key));
 
-    SavedStructHeader header = {
-        .magic = ctx->magic,
-        .version = ctx->version,
-        .checksum = saved_struct_checksum(ctx->data, ctx->size),
-        .flags = 0,
-        .timestamp = 0,
-    };
-
-    size_t blob_size = sizeof(header) + ctx->size;
-    /* Blob MUSS internes DRAM sein — er wird von nvs_set_blob während des
-     * Flash-Writes (Cache aus) gelesen. */
-    uint8_t* blob = heap_caps_malloc(blob_size, MALLOC_CAP_INTERNAL);
+    nvs_handle_t nvs;
+    uint32_t generation = 0;
     bool result = false;
-    if(blob) {
-        memcpy(blob, &header, sizeof(header));
-        memcpy(blob + sizeof(header), ctx->data, ctx->size);
 
-        nvs_handle_t nvs;
-        if(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
-            if(nvs_set_blob(nvs, key, blob, blob_size) == ESP_OK && nvs_commit(nvs) == ESP_OK) {
+    if(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        /* Bump the generation first so both copies can be stamped with it. */
+        nvs_get_u32(nvs, NVS_GENERATION_KEY, &generation);
+        generation++;
+
+        SavedStructHeader header = {
+            .magic = ctx->magic,
+            .version = ctx->version,
+            .checksum = saved_struct_checksum(ctx->data, ctx->size),
+            .flags = 0,
+            .timestamp = generation,
+        };
+
+        size_t blob_size = sizeof(header) + ctx->size;
+        /* Blob MUSS internes DRAM sein — er wird von nvs_set_blob während des
+         * Flash-Writes (Cache aus) gelesen. */
+        uint8_t* blob = heap_caps_malloc(blob_size, MALLOC_CAP_INTERNAL);
+        if(blob) {
+            memcpy(blob, &header, sizeof(header));
+            memcpy(blob + sizeof(header), ctx->data, ctx->size);
+
+            if(nvs_set_blob(nvs, key, blob, blob_size) == ESP_OK &&
+               nvs_set_u32(nvs, NVS_GENERATION_KEY, generation) == ESP_OK &&
+               nvs_commit(nvs) == ESP_OK) {
                 result = true;
             }
-            nvs_close(nvs);
+            heap_caps_free(blob);
+        } else {
+            FURI_LOG_E(TAG, "Failed to allocate internal blob for NVS save");
         }
-        heap_caps_free(blob);
-    } else {
-        FURI_LOG_E(TAG, "Failed to allocate internal blob for NVS save");
+        nvs_close(nvs);
     }
 
+    ctx->generation = generation;
     ctx->result = result;
     ctx->done = true;
     vTaskDelete(NULL);
@@ -323,8 +344,9 @@ static bool saved_struct_nvs_save(
     const void* data,
     size_t size,
     uint8_t magic,
-    uint8_t version) {
-    FURI_LOG_W(TAG, "No SD card, saving \"%s\" to NVS", path);
+    uint8_t version,
+    uint32_t* generation_out) {
+    FURI_LOG_I(TAG, "Saving \"%s\" to NVS backup", path);
 
     /* Den Write auf einen Task mit internem DRAM-Stack auslagern — plain
      * xTaskCreate liefert hier einen internen Stack (kein SPIRAM_ALLOW_STACK),
@@ -336,6 +358,7 @@ static bool saved_struct_nvs_save(
         .size = size,
         .magic = magic,
         .version = version,
+        .generation = 0,
         .result = false,
         .done = false,
     };
@@ -348,6 +371,8 @@ static bool saved_struct_nvs_save(
     while(!ctx.done) {
         vTaskDelay(pdMS_TO_TICKS(2));
     }
+
+    if(generation_out) *generation_out = ctx.generation;
 
     if(!ctx.result) {
         FURI_LOG_E(TAG, "NVS save failed for \"%s\"", path);
@@ -369,14 +394,36 @@ bool saved_struct_save(
 
     FURI_LOG_I(TAG, "Saving \"%s\" (%u bytes)", path, (unsigned)size);
 
-    Storage* storage = saved_struct_storage_open();
-    if(!storage) {
-        return saved_struct_nvs_save(path, data, size, magic, version);
+    /* NVS first. It needs no card and gives us the generation stamp that both
+     * copies are written with. The loader then picks whichever copy has the
+     * higher generation, so a failed SD write can never resurrect an old value
+     * on the next boot. */
+    uint32_t generation = 0;
+    bool nvs_ok = saved_struct_nvs_save(path, data, size, magic, version, &generation);
+    if(!nvs_ok || generation == 0) {
+        /* NVS is unusable (no space / not initialised). Make the file version
+         * unambiguously newer so a stale NVS blob cannot win at load time. */
+        generation = 0xFFFFFFFFu;
+        FURI_LOG_E(TAG, "NVS save failed \"%s\"", path);
     }
 
-    bool result = saved_struct_file_save(storage, path, data, size, magic, version);
-    furi_record_close(RECORD_STORAGE);
-    return result;
+    /* SD card file (backup, and the only copy if NVS is unavailable). */
+    bool file_ok = false;
+    Storage* storage = saved_struct_storage_open();
+    if(storage) {
+        file_ok =
+            saved_struct_file_save(storage, path, data, size, magic, version, generation);
+        furi_record_close(RECORD_STORAGE);
+        if(file_ok) {
+            FURI_LOG_I(TAG, "File save ok \"%s\" (gen %lu)", path, (unsigned long)generation);
+        } else {
+            FURI_LOG_E(TAG, "File save FAILED \"%s\"", path);
+        }
+    } else {
+        FURI_LOG_W(TAG, "No storage; file save skipped \"%s\"", path);
+    }
+
+    return file_ok || nvs_ok;
 }
 
 bool saved_struct_load(const char* path, void* data, size_t size, uint8_t magic, uint8_t version) {
@@ -388,18 +435,67 @@ bool saved_struct_load(const char* path, void* data, size_t size, uint8_t magic,
 
     Storage* storage = saved_struct_storage_open();
     if(!storage) {
-        return saved_struct_nvs_load(path, data, size, magic, version);
+        return saved_struct_nvs_load(path, data, size, magic, version, NULL);
     }
 
-    bool result = saved_struct_file_load(storage, path, data, size, magic, version);
+    /* Read both copies and use the one with the higher generation. The old
+     * code always preferred the SD file, which silently reverted a setting
+     * whenever a write failed (full or read-only card): NVS had the new value
+     * but the stale file won on the next boot. */
+    uint32_t file_gen = 0;
+    bool file_ok =
+        saved_struct_file_load(storage, path, data, size, magic, version, &file_gen);
 
-    if(!result && saved_struct_nvs_load(path, data, size, magic, version)) {
-        // Legacy settings from an NVS-only firmware — migrate them to the SD card
-        FURI_LOG_I(TAG, "Migrating \"%s\" from NVS to SD", path);
-        saved_struct_file_save(storage, path, data, size, magic, version);
+    uint32_t nvs_gen = 0;
+    uint8_t* nvs_data = malloc(size);
+    bool nvs_ok = false;
+    if(nvs_data) {
+        nvs_ok = saved_struct_nvs_load(path, nvs_data, size, magic, version, &nvs_gen);
+    }
+
+    bool result = false;
+    if(file_ok && nvs_ok) {
+        if(nvs_gen > file_gen) {
+            memcpy(data, nvs_data, size);
+            FURI_LOG_W(
+                TAG,
+                "NVS copy is newer (gen %lu > %lu), using it \"%s\"",
+                (unsigned long)nvs_gen,
+                (unsigned long)file_gen,
+                path);
+            /* Heal the stale file. */
+            saved_struct_file_save(storage, path, data, size, magic, version, nvs_gen);
+        } else {
+            FURI_LOG_I(
+                TAG,
+                "Loaded from SD \"%s\" (gen %lu)",
+                path,
+                (unsigned long)file_gen);
+            /* Heal NVS if it holds a different value. The generation check
+             * alone would rewrite NVS on every boot, so compare the payload
+             * first: identical data needs no flash write. */
+            if(nvs_gen != file_gen && memcmp(nvs_data, data, size) != 0) {
+                uint32_t ignored = 0;
+                saved_struct_nvs_save(path, data, size, magic, version, &ignored);
+            }
+        }
+        result = true;
+    } else if(file_ok) {
+        FURI_LOG_I(TAG, "Loaded from SD \"%s\" (no usable NVS copy)", path);
+        /* Migrate into NVS so the early boot path (before storage exists) can
+         * see this value too. */
+        uint32_t ignored = 0;
+        saved_struct_nvs_save(path, data, size, magic, version, &ignored);
+        result = true;
+    } else if(nvs_ok) {
+        memcpy(data, nvs_data, size);
+        FURI_LOG_W(TAG, "Loaded from NVS (SD copy missing/invalid) \"%s\"", path);
+        /* Migrate back to the card. */
+        saved_struct_file_save(storage, path, data, size, magic, version, nvs_gen);
         result = true;
     }
 
+    free(nvs_data);
     furi_record_close(RECORD_STORAGE);
     return result;
 }

@@ -6,6 +6,7 @@
 
 #include <update_util/update_operation.h>
 #include <notification/notification_messages.h>
+#include <notification/notification_app.h>
 
 #include <loader/loader.h>
 #include <dolphin/dolphin.h>
@@ -380,8 +381,19 @@ static void power_prepare_dolphin_for_sleep(void) {
     furi_record_close(RECORD_DOLPHIN);
 }
 
+static void power_flush_notification_settings(void) {
+    /* Notification colour/backlight changes are save-on-queue. Flush them
+     * synchronously before the reset path so a change made just before
+     * rebooting is on disk/NVS when the next boot loads settings. */
+    if(!furi_record_exists(RECORD_NOTIFICATION)) return;
+    NotificationApp* notification = furi_record_open(RECORD_NOTIFICATION);
+    notification_message_save_settings_block(notification);
+    furi_record_close(RECORD_NOTIFICATION);
+}
+
 static void power_handle_shutdown(Power* power) {
     UNUSED(power);
+    power_flush_notification_settings();
     power_prepare_dolphin_for_sleep();
     furi_hal_power_off();
     /* furi_hal_power_off() should not return (enters deep sleep).
@@ -390,6 +402,7 @@ static void power_handle_shutdown(Power* power) {
 }
 
 static void power_handle_reboot(PowerBootMode mode) {
+    power_flush_notification_settings();
     if(mode == PowerBootModeNormal) {
         /* Normal reboots only. dolphin_flush() blocks on the dolphin service
          * with FuriWaitForever, and a DFU or update reboot has to reach the

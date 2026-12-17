@@ -43,6 +43,17 @@ typedef struct {
     FavoriteApp favorite_apps[FavoriteAppNumber];
     FavoriteApp dummy_apps[DummyAppNumber];
     uint8_t hold_ok_action;
+} DesktopSettingsV19;
+
+typedef struct {
+    uint32_t auto_lock_delay_ms;
+    uint8_t usb_inhibit_auto_lock;
+    uint8_t displayBatteryPercentage;
+    uint8_t dummy_mode;
+    uint8_t display_clock;
+    FavoriteApp favorite_apps[FavoriteAppNumber];
+    FavoriteApp dummy_apps[DummyAppNumber];
+    uint8_t hold_ok_action;
 } DesktopSettingsV18;
 
 static void desktop_settings_migrate_v17(
@@ -111,20 +122,38 @@ void desktop_settings_load(DesktopSettings* settings) {
             }
 
         } else if(version == DESKTOP_SETTINGS_VER_19) {
-            DesktopSettings* settings_v19 = malloc(sizeof(DesktopSettings));
+            DesktopSettingsV19* settings_v19 = malloc(sizeof(DesktopSettingsV19));
 
+            /* v19 did not have control_center_style. Loading it with the
+             * current sizeof() asked saved_struct for more bytes than the file
+             * holds, so the read always failed and every v19 user lost their
+             * favourites/auto-lock on the first boot of v20. Load the exact
+             * old layout, then migrate field by field. */
             success = saved_struct_load(
                 DESKTOP_SETTINGS_PATH,
                 settings_v19,
-                sizeof(DesktopSettings),
+                sizeof(DesktopSettingsV19),
                 DESKTOP_SETTINGS_MAGIC,
                 DESKTOP_SETTINGS_VER_19);
 
             if(success) {
-                memcpy(settings, settings_v19, sizeof(DesktopSettings));
-                if(settings->hold_ok_action >= DesktopHoldOkActionCount) {
-                    settings->hold_ok_action = DesktopHoldOkActionFavoriteApp;
-                }
+                settings->auto_lock_delay_ms = settings_v19->auto_lock_delay_ms;
+                settings->usb_inhibit_auto_lock = settings_v19->usb_inhibit_auto_lock;
+                settings->displayBatteryPercentage = settings_v19->displayBatteryPercentage;
+                settings->dummy_mode = settings_v19->dummy_mode;
+                settings->display_clock = settings_v19->display_clock;
+                memcpy(
+                    settings->favorite_apps,
+                    settings_v19->favorite_apps,
+                    sizeof(settings->favorite_apps));
+                memcpy(
+                    settings->dummy_apps,
+                    settings_v19->dummy_apps,
+                    sizeof(settings->dummy_apps));
+                settings->hold_ok_action =
+                    settings_v19->hold_ok_action < DesktopHoldOkActionCount ?
+                        settings_v19->hold_ok_action :
+                        DesktopHoldOkActionFavoriteApp;
                 /* Momentum is the new default from v20 onward. Users can
                  * switch back to the expanded T-Embed layout in Desktop. */
                 settings->control_center_style = DesktopControlCenterStyleMomentum;

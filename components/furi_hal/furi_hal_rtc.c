@@ -18,6 +18,23 @@
 #define FURI_HAL_RTC_TIMEZONE_MINUTES_MIN (-12 * 60)
 #define FURI_HAL_RTC_TIMEZONE_MINUTES_MAX (14 * 60)
 
+/* The T-Embed has no battery-backed RTC chip. The ESP32 keeps its RTC domain
+ * only while powered, so a wall-clock value entered through Settings or SNTP
+ * used to vanish on every reboot and the clock fell back to the epoch. Persist
+ * the last known UTC time: first in RTC slow memory (free, survives soft
+ * resets and deep sleep) and, less often, through saved_struct (survives a
+ * full power cycle). The clock cannot advance while the board is unpowered,
+ * but it no longer jumps back to 1970. */
+#define FURI_HAL_RTC_CLOCK_PATH    "/int/.clock.settings"
+#define FURI_HAL_RTC_CLOCK_MAGIC   0x43
+#define FURI_HAL_RTC_CLOCK_VERSION 1
+/* Any time before this is "never set" (2023-11-14). */
+#define FURI_HAL_RTC_CLOCK_MIN_EPOCH 1700000000UL
+
+typedef struct {
+    uint32_t epoch;
+} FuriHalRtcClockSettings;
+
 typedef struct {
     uint8_t time_format;
     uint8_t date_format;
@@ -163,6 +180,13 @@ RTC_NOINIT_ATTR static uint32_t furi_hal_rtc_resume_magic;
 RTC_NOINIT_ATTR static uint32_t furi_hal_rtc_resume_armed;
 RTC_NOINIT_ATTR static char furi_hal_rtc_resume_app[FURI_HAL_RTC_RESUME_APP_SIZE];
 
+/* Latest wall-clock value we have seen. Kept in RTC slow memory so a software
+ * reset or deep-sleep wake does not lose it, with the saved_struct copy as the
+ * cold-boot fallback. */
+#define FURI_HAL_RTC_CLOCK_MAGIC_RTC 0x434c4b31UL // "CLK1"
+RTC_NOINIT_ATTR static uint32_t furi_hal_rtc_clock_magic;
+RTC_NOINIT_ATTR static uint32_t furi_hal_rtc_clock_epoch;
+
 /* Build a monotonic elapsed clock directly from raw RTC slow-clock ticks. The
  * ESP-IDF absolute RTC-time helper can rebase its retained origin after a new
  * image is flashed, producing a large one-time jump. Accumulating tick deltas
@@ -181,6 +205,60 @@ RTC_NOINIT_ATTR static uint32_t furi_hal_rtc_inactivity_magic;
 RTC_NOINIT_ATTR static uint32_t furi_hal_rtc_sleep_armed;
 RTC_NOINIT_ATTR static uint64_t furi_hal_rtc_sleep_start_us;
 RTC_NOINIT_ATTR static uint64_t furi_hal_rtc_last_sleep_seconds;
+
+/* ---- Wall-clock persistence ---- */
+
+static void furi_hal_rtc_remember_clock(uint32_t epoch) {
+    if(epoch < FURI_HAL_RTC_CLOCK_MIN_EPOCH) return;
+    furi_hal_rtc_clock_epoch = epoch;
+    furi_hal_rtc_clock_magic = FURI_HAL_RTC_CLOCK_MAGIC_RTC;
+}
+
+static void furi_hal_rtc_save_clock(void) {
+    const uint32_t epoch = (uint32_t)(time(NULL) + furi_hal_rtc.time_offset);
+    if(epoch < FURI_HAL_RTC_CLOCK_MIN_EPOCH) return;
+
+    furi_hal_rtc_remember_clock(epoch);
+
+    const FuriHalRtcClockSettings settings = {.epoch = epoch};
+    saved_struct_save(
+        FURI_HAL_RTC_CLOCK_PATH,
+        &settings,
+        sizeof(settings),
+        FURI_HAL_RTC_CLOCK_MAGIC,
+        FURI_HAL_RTC_CLOCK_VERSION);
+}
+
+static void furi_hal_rtc_restore_clock(void) {
+    uint32_t epoch = 0;
+
+    if(furi_hal_rtc_clock_magic == FURI_HAL_RTC_CLOCK_MAGIC_RTC) {
+        epoch = furi_hal_rtc_clock_epoch;
+
+        /* RTC slow memory survives deep sleep but the clock stopped while the
+         * CPU was asleep. Add that interval back when this boot is a wake. */
+        if(esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED &&
+           furi_hal_rtc_inactivity_magic == FURI_HAL_RTC_INACTIVITY_MAGIC &&
+           furi_hal_rtc_last_sleep_seconds < UINT32_MAX) {
+            epoch += (uint32_t)furi_hal_rtc_last_sleep_seconds;
+        }
+    } else {
+        FuriHalRtcClockSettings settings;
+        if(saved_struct_load(
+               FURI_HAL_RTC_CLOCK_PATH,
+               &settings,
+               sizeof(settings),
+               FURI_HAL_RTC_CLOCK_MAGIC,
+               FURI_HAL_RTC_CLOCK_VERSION)) {
+            epoch = settings.epoch;
+        }
+    }
+
+    if(epoch < FURI_HAL_RTC_CLOCK_MIN_EPOCH) return;
+
+    furi_hal_rtc.time_offset = (int64_t)epoch - (int64_t)time(NULL);
+    furi_hal_rtc_remember_clock(epoch);
+}
 
 static uint64_t furi_hal_rtc_slowclk_to_us(uint64_t ticks, uint32_t period) {
     /* Split the multiplication like ESP-IDF's esp_rtc_get_time_us() so the
@@ -300,7 +378,14 @@ bool furi_hal_rtc_take_resume_app(char* name, size_t name_size) {
 }
 
 static time_t furi_hal_rtc_now(void) {
-    return time(NULL) + (time_t)furi_hal_rtc.time_offset;
+    const time_t now = time(NULL) + (time_t)furi_hal_rtc.time_offset;
+    /* Keep the RTC-domain copy current for the next soft reset. This is a pair
+     * of plain stores, no flash traffic, so calling it from desktop clock
+     * updates or file timestamping is cheap. */
+    if(now >= (time_t)FURI_HAL_RTC_CLOCK_MIN_EPOCH) {
+        furi_hal_rtc_remember_clock((uint32_t)now);
+    }
+    return now;
 }
 
 void furi_hal_rtc_init_early(void) {
@@ -316,6 +401,9 @@ void furi_hal_rtc_init(void) {
      * initialized immediately before this call, so restore their equivalent. */
     furi_hal_rtc_load_locale();
     furi_hal_rtc_apply_timezone();
+    /* Restore the last wall-clock value. Done after NVS is available and, on a
+     * cold boot, before any service starts reading the time. */
+    furi_hal_rtc_restore_clock();
 }
 
 void furi_hal_rtc_prepare_for_shutdown(void) {
@@ -450,6 +538,8 @@ void furi_hal_rtc_set_datetime(DateTime* datetime) {
     const time_t target = mktime(&desired);
     if(target != (time_t)-1) {
         furi_hal_rtc.time_offset = (int64_t)target - (int64_t)time(NULL);
+        /* Persist immediately: users usually enter the clock and reboot. */
+        furi_hal_rtc_save_clock();
     }
 }
 
@@ -459,6 +549,8 @@ void furi_hal_rtc_sync_system_time(void) {
      * that offset would make the freshly synchronized clock wrong by the old
      * correction. */
     furi_hal_rtc.time_offset = 0;
+    /* Store the freshly synchronized time so it survives the next reboot. */
+    furi_hal_rtc_save_clock();
 }
 
 uint32_t furi_hal_rtc_get_timestamp(void) {

@@ -151,6 +151,7 @@ static void backlight_changed(VariableItem* item) {
     app->notification->settings.display_brightness = backlight_value[index];
 
     notification_message(app->notification, &sequence_display_backlight_force_on);
+    notification_message_save_settings(app->notification); /* persist */
 }
 
 static void screen_changed(VariableItem* item) {
@@ -164,6 +165,7 @@ static void screen_changed(VariableItem* item) {
         furi_timer_stop(app->notification->display_timer);
     }
     notification_message(app->notification, &sequence_display_backlight_on);
+    notification_message_save_settings(app->notification); /* persist */
 }
 
 static void volume_changed(VariableItem* item) {
@@ -173,6 +175,7 @@ static void volume_changed(VariableItem* item) {
     variable_item_set_current_value_text(item, volume_text[index]);
     app->notification->settings.speaker_volume = volume_value[index];
     notification_message(app->notification, &sequence_note_c);
+    notification_message_save_settings(app->notification); /* persist */
 }
 
 // --- NIGHT SHIFT ---
@@ -186,6 +189,7 @@ static void sleep_changed(VariableItem* item) {
 
     /* Re-arm against the new delay straight away. */
     notification_message(app->notification, &sequence_display_backlight_on);
+    notification_message_save_settings(app->notification); /* persist */
 }
 
 static void night_shift_changed(VariableItem* item) {
@@ -903,7 +907,9 @@ int32_t notification_settings_app(void* p) {
     UNUSED(p);
     NotificationAppSettings* app = alloc_settings();
     view_dispatcher_run(app->view_dispatcher);
-    notification_message_save_settings(app->notification);
+    /* Blocking: make sure the last change is on disk/NVS before the app
+     * (and possibly the device) goes away. */
+    notification_message_save_settings_block(app->notification);
     free_settings(app);
     return 0;
 }
